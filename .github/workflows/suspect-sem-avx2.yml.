@@ -1,0 +1,73 @@
+name: Suspect sem AVX2
+on:
+  workflow_dispatch:
+    inputs:
+      testar:
+        description: Rodar também os testes do tradutor (mais demorado)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 180
+    env:
+      TAG: v2.3.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Baixar o Suspect e aplicar o patch
+        shell: pwsh
+        run: |
+          git clone -c core.autocrlf=false --depth 1 --branch $env:TAG https://github.com/DKSus17/Suspect src
+          if ($LASTEXITCODE) { throw 'clone falhou' }
+          git -C src apply --ignore-whitespace ../patches/suspect-no-avx2.patch
+          if ($LASTEXITCODE) { throw 'patch nao aplicou' }
+
+      - name: Compilar o motor para Ivy Bridge
+        shell: pwsh
+        working-directory: src
+        run: |
+          $rust = (Select-String engine/rust-toolchain.toml -Pattern '^channel\s*=\s*"([0-9.]+)"').Matches.Groups[1].Value
+          rustup toolchain install $rust --profile minimal --no-self-update
+          $env:RUSTUP_TOOLCHAIN = $rust
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\10.0.26100.0\x64'
+          $env:DXC = Join-Path $sdk 'dxc.exe'
+          $env:PATH = "$sdk;$env:PATH"
+          ./scripts/build-engine.ps1 -CpuTarget ivybridge -AllowDirty
+
+      - name: Testar o tradutor
+        if: ${{ inputs.testar }}
+        shell: pwsh
+        working-directory: src/engine
+        run: |
+          $env:DXC = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe'
+          cargo test --locked -p suspect ivy_bridge
+
+      - name: Montar o ZIP do motor
+        shell: pwsh
+        run: |
+          $rel = Get-Content src/launcher/src-tauri/engine-release.json -Raw | ConvertFrom-Json
+          Invoke-WebRequest $rel.url -OutFile oficial.zip
+          if ((Get-FileHash oficial.zip).Hash -ne $rel.sha256) { throw 'ZIP oficial com hash diferente' }
+          Expand-Archive oficial.zip pacote
+          Remove-Item pacote/victory-suspect-znver5.exe, pacote/victory-suspect-alderlake.exe -ErrorAction SilentlyContinue
+          $built = (Get-ChildItem src/build/engine -Directory | Select-Object -First 1).FullName
+          Copy-Item "$built/victory-suspect.exe" pacote/victory-suspect.exe -Force
+          $info = Get-Content pacote/build-info.json -Raw | ConvertFrom-Json -AsHashtable -DateKind String
+          $info.sha256 = (Get-FileHash pacote/victory-suspect.exe).Hash.ToLowerInvariant()
+          $info.cpuTarget = 'ivybridge'
+          $info.dirty = $true
+          $info.Remove('znver5_sha256')
+          $info | ConvertTo-Json | Set-Content pacote/build-info.json -Encoding utf8NoBOM
+          Set-Content pacote/SOURCE.txt "VIctory Suspect $env:TAG modificado (patches/suspect-no-avx2.patch). Licenca GPL-3.0-or-later. Fonte: https://github.com/DKSus17/Suspect + o patch."
+          Compress-Archive pacote/* VIctory-Suspect-Engine-2.3.0-sem-avx2.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: suspect-sem-avx2
+          path: VIctory-Suspect-Engine-2.3.0-sem-avx2.zip
+          compression-level: 0
